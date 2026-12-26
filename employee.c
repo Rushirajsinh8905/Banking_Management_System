@@ -36,23 +36,16 @@ static void add_customer(int sock) {
         return;
     }
 
-    int new_id = -1;
+    /* Append lock: duplicate-username check + new id + write are ONE step; no
+     * existing customer row is locked, so everyone else keeps working. */
+    AccountRecord r = { .balance = balance, .active = ACCOUNT_ACTIVE };
+    safe_copy(r.username, username, sizeof(r.username));
+    safe_copy(r.password, password, sizeof(r.password));
+    int cr = acct_create(ROLE_CUSTOMER, &r);
+    int new_id = r.id;
     const char *err = NULL;
-
-    db_wrlock(DB_CUSTOMERS);
-    if (find_account_by_username(ROLE_CUSTOMER, username, NULL)) {
-        err = "Username already exists\n";
-    } else {
-        new_id = get_next_id_csv(CUSTOMERS_CSV);
-        AccountRecord r = { .id = new_id, .balance = balance, .active = ACCOUNT_ACTIVE };
-        safe_copy(r.username, username, sizeof(r.username));
-        safe_copy(r.password, password, sizeof(r.password));
-        char acc_line[256];
-        format_account_line(ROLE_CUSTOMER, acc_line, sizeof(acc_line), &r);
-        if (append_line(CUSTOMERS_CSV, acc_line) != 0)      /* open + write + fsync */
-            err = "Error saving customer\n";
-    }
-    db_unlock(DB_CUSTOMERS);
+    if (cr == 0)      err = "Username already exists\n";
+    else if (cr < 0)  err = "Error saving customer\n";
 
     if (err) { send_message(sock, err); return; }
     if (balance > 0) log_transaction(new_id, "OPENING_DEPOSIT", balance, balance);
@@ -70,14 +63,13 @@ static void view_assigned_loans(int sock, int eid) {
     int count = 0;
     sb_appendf(&out, "\n=== Assigned Loans ===\n");
 
-    db_rdlock(DB_LOANS);
-    LineReader lr;
-    if (lr_open(&lr, LOANS_CSV) == 0) {
-        char line[300];
-        if (lr_next(&lr, line, sizeof(line))) {
-            while (lr_next(&lr, line, sizeof(line))) {
+    Table t;
+    if (tbl_open(&t, TBL_LOANS) == 0) {
+        LineReader lr;
+        if (rows_begin(&t, &lr) == 0) {
+            char line[REC_BUF_MAX];
+            while (row_next(&t, &lr, line, sizeof(line))) {
                 LoanRecord l;
-                trim_string(line);
                 if (parse_loan_line(line, &l) && strcmp(l.assigned, emp_id_str) == 0) {
                     sb_appendf(&out, "Loan ID: %d | Customer: %d | Amount: %.2f | Type: %s | "
                                      "Tenure: %dy | Status: %s\n",
@@ -85,52 +77,22 @@ static void view_assigned_loans(int sock, int eid) {
                     count++;
                 }
             }
+            lr_close(&lr);
         }
-        lr_close(&lr);
+        tbl_close(&t);
     }
-    db_unlock(DB_LOANS);
 
     if (count == 0) sb_appendf(&out, "No loans assigned to you\n");
     if (out.data) send_message(sock, out.data);
     sb_free(&out);
 }
 
-/* Caller holds db_wrlock(DB_CUSTOMERS). Returns 0 on success. */
-static int credit_customer(int cid, double amount, double *new_balance) {
-    CsvRewrite rw;
-    if (csv_rewrite_begin(&rw, CUSTOMERS_CSV, role_tmp_path(ROLE_CUSTOMER)) != 0) return -1;
-
-    char line[256];
-    int found = 0;
-    if (!lr_next(&rw.in, line, sizeof(line))) line[0] = '\0';
-    sb_puts(&rw.out, role_csv_header(ROLE_CUSTOMER));
-
-    while (lr_next(&rw.in, line, sizeof(line))) {
-        AccountRecord r;
-        trim_string(line);
-        if (!parse_account_line(ROLE_CUSTOMER, line, &r)) {
-            if (line[0]) sb_appendf(&rw.out, "%s\n", line);
-            continue;
-        }
-        if (r.id == cid && r.active == ACCOUNT_ACTIVE) {   /* never credit a deactivated/closed account */
-            r.balance += amount;
-            *new_balance = r.balance;
-            found = 1;
-        }
-        write_account_line(ROLE_CUSTOMER, &rw.out, &r);
-    }
-
-    if (!found) { csv_rewrite_abort(&rw); return -1; }
-    return csv_rewrite_commit(&rw);
-}
-
-/* FIXES vs. old version:
- *  - loans.csv and customers.csv were rewritten with NO locking at all
- *  - an already approved loan could be approved again -> money credited twice
- *  - a "DEBUG: ..." line was sent to the client
- *  - if crediting failed, the loan stayed "approved" anyway
- * Now: lock loans -> customers (lock order), build the new loans file, credit
- * the customer, and only if that worked rename the new loans file in. */
+/* Record-level version of loan processing.
+ *  - Locks ONE loan row (not the loans file) and, for an approval, ONE customer row.
+ *  - Lock order: LOANS < CUSTOMERS (table order), inside a table by offset.
+ *  - Approval changes the loan row AND the customer's balance in a single
+ *    journal entry: after a crash both happen or neither (v3 could leave
+ *    "approved but not credited").                                            */
 static void process_loan(int sock, int eid) {
     char buf[BUFFER_SIZE];
     int lid, approve;
@@ -149,77 +111,76 @@ static void process_loan(int sock, int eid) {
     char emp_id_str[20];
     snprintf(emp_id_str, sizeof(emp_id_str), "%d", eid);
 
-    enum { NOT_FOUND, NOT_YOURS, NOT_PENDING, DONE, CREDIT_FAIL, IO_FAIL, CREDIT_LATE_FAIL } status = NOT_FOUND;
-    LoanRecord target;
+    enum { NOT_FOUND, NOT_YOURS, NOT_PENDING, DONE, CREDIT_FAIL, IO_FAIL } status = NOT_FOUND;
+    LoanRecord l;
+    memset(&l, 0, sizeof(l));
     double new_balance = 0;
-    CsvRewrite rw;
 
-    db_wrlock(DB_LOANS);
-    if (csv_rewrite_begin(&rw, LOANS_CSV, LOANS_TMP) != 0) {
-        db_unlock(DB_LOANS);
+    Table lt;
+    if (tbl_open(&lt, TBL_LOANS) != 0) {
         send_message(sock, "Error opening loans file\n");
         return;
     }
 
-    char line[300];
-    if (!lr_next(&rw.in, line, sizeof(line))) line[0] = '\0';
-    sb_puts(&rw.out, LOANS_HEADER);
-
-    while (lr_next(&rw.in, line, sizeof(line))) {
-        LoanRecord l;
-        trim_string(line);
-        if (!parse_loan_line(line, &l)) {
-            if (line[0]) sb_appendf(&rw.out, "%s\n", line);
-            continue;
-        }
-        if (l.loan_id == lid) {
-            if (strcmp(l.assigned, emp_id_str) != 0)   status = NOT_YOURS;
-            else if (strcmp(l.status, "pending") != 0) status = NOT_PENDING;
-            else {
-                safe_copy(l.status, approve ? "approved" : "rejected", sizeof(l.status));
-                target = l;
-                status = DONE;
+    off_t l_off;
+    int lf = loan_find(&lt, lid, &l, &l_off);              /* look up first, no record lock held */
+    if (lf < 0) status = IO_FAIL;
+    if (lf == 1) {
+        int lk = loan_lock(&lt, l_off, lid, &l);           /* lock this loan row + re-read */
+        if (lk < 0) status = IO_FAIL;
+        if (lk == 1) {
+            if (strcmp(l.assigned, emp_id_str) != 0)       status = NOT_YOURS;
+            else if (strcmp(l.status, "pending") != 0)     status = NOT_PENDING;
+            else if (!approve) {
+                RecWrite w;
+                safe_copy(l.status, "rejected", sizeof(l.status));
+                status = (loan_stage(&w, &lt, l_off, &l) == 0 && rec_commit(&w, 1) == 0) ? DONE : IO_FAIL;
+            } else {
+                Table ct;
+                if (tbl_open(&ct, TBL_CUSTOMERS) != 0) {
+                    status = IO_FAIL;
+                } else {
+                    AccountRecord cust;
+                    off_t c_off;
+                    int cf = acct_find(&ct, ROLE_CUSTOMER, l.customer_id, &cust, &c_off);
+                    if (cf < 0) status = IO_FAIL;
+                    else if (cf == 0) status = CREDIT_FAIL;
+                    else {
+                        int ck = acct_lock(&ct, ROLE_CUSTOMER, c_off, l.customer_id, &cust);
+                        if (ck < 0) status = IO_FAIL;
+                        else if (ck == 0 || cust.active != ACCOUNT_ACTIVE) {
+                            if (ck == 1) tbl_unlock_rec(&ct, c_off);
+                            status = CREDIT_FAIL;           /* loan stays pending */
+                        } else {
+                            RecWrite w[2];
+                            safe_copy(l.status, "approved", sizeof(l.status));
+                            cust.balance += l.amount;
+                            if (loan_stage(&w[0], &lt, l_off, &l) == 0 &&
+                                acct_stage(&w[1], &ct, ROLE_CUSTOMER, c_off, &cust) == 0 &&
+                                rec_commit(w, 2) == 0) {
+                                new_balance = cust.balance;
+                                status = DONE;
+                                log_transaction(l.customer_id, "LOAN_CREDIT", l.amount, new_balance);
+                            } else {
+                                status = IO_FAIL;
+                            }
+                            tbl_unlock_rec(&ct, c_off);
+                        }
+                    }
+                    tbl_close(&ct);
+                }
             }
+            tbl_unlock_rec(&lt, l_off);
         }
-        write_loan_line(&rw.out, &l);
     }
-
-    if (status != DONE) {
-        csv_rewrite_abort(&rw);
-    } else if (approve) {
-        /* Two files must change (loans.csv and customers.csv) and a crash can
-         * only stop us BETWEEN them. Order chosen so that the worst case never
-         * creates money:  1) check the customer can receive money,
-         * 2) save "approved" in loans.csv, 3) credit the customer.
-         * A crash after step 2 leaves "approved, not credited" (visible and
-         * fixable); the old order could credit twice. */
-        AccountRecord cust;
-        db_wrlock(DB_CUSTOMERS);
-        if (!find_account_by_id(ROLE_CUSTOMER, target.customer_id, &cust) ||
-            cust.active != ACCOUNT_ACTIVE) {
-            status = CREDIT_FAIL;
-            csv_rewrite_abort(&rw);                 /* keep loan pending */
-        } else if (csv_rewrite_commit(&rw) != 0) {  /* step 2 */
-            status = IO_FAIL;
-        } else if (credit_customer(target.customer_id, target.amount, &new_balance) != 0) {
-            status = CREDIT_LATE_FAIL;              /* step 3 failed */
-            log_err("[ALERT] loan %d approved but crediting customer %d FAILED\n",
-                    target.loan_id, target.customer_id);
-        } else {
-            log_transaction(target.customer_id, "LOAN_CREDIT", target.amount, new_balance);
-        }
-        db_unlock(DB_CUSTOMERS);
-    } else if (csv_rewrite_commit(&rw) != 0) {
-        status = IO_FAIL;
-    }
-    db_unlock(DB_LOANS);
+    tbl_close(&lt);
 
     switch (status) {
         case DONE:
             if (approve) {
                 snprintf(buf, sizeof(buf),
                          "Loan approved! Amount %.2f credited to customer %d's account\n",
-                         target.amount, target.customer_id);
+                         l.amount, l.customer_id);
                 send_message(sock, buf);
             } else {
                 send_message(sock, "Loan rejected\n");
@@ -228,7 +189,6 @@ static void process_loan(int sock, int eid) {
         case NOT_YOURS:   send_message(sock, "This loan is not assigned to you\n"); break;
         case NOT_PENDING: send_message(sock, "This loan has already been processed\n"); break;
         case CREDIT_FAIL: send_message(sock, "Customer account is missing, deactivated or closed; loan left pending\n"); break;
-        case CREDIT_LATE_FAIL: send_message(sock, "Loan saved as approved but crediting the account failed - contact the administrator\n"); break;
         case IO_FAIL:     send_message(sock, "Error saving loan file\n"); break;
         default:          send_message(sock, "Loan not found\n"); break;
     }
@@ -247,11 +207,12 @@ static void view_customer_transactions(int sock) {
     int count = 0;
     sb_appendf(&out, "\n=== Customer Transaction History (Passbook) ===\n");
 
-    db_rdlock(DB_TRANSACTIONS);
-    LineReader lr;
-    if (lr_open(&lr, TRANSACTIONS_CSV) == 0) {
-        char line[256];
-        if (lr_next(&lr, line, sizeof(line))) {
+    Table t;
+    if (tbl_open(&t, TBL_TRANSACTIONS) == 0) {
+        LineReader lr;
+        if (tbl_load(&t, &lr) == 0) {
+            char line[256];
+            lr_next(&lr, line, sizeof(line));            /* header */
             while (lr_next(&lr, line, sizeof(line))) {
                 int customer_id;
                 char type[20], timestamp[50];
@@ -265,10 +226,10 @@ static void view_customer_transactions(int sock) {
                     count++;
                 }
             }
+            lr_close(&lr);
         }
-        lr_close(&lr);
+        tbl_close(&t);
     }
-    db_unlock(DB_TRANSACTIONS);
 
     if (count == 0) sb_appendf(&out, "No transactions found for this customer\n");
     if (out.data) send_message(sock, out.data);
@@ -292,41 +253,36 @@ static void close_account(int sock) {
     if (strcmp(buf, "YES") != 0) { send_message(sock, "Cancelled\n"); return; }
 
     enum { C_NOT_FOUND, C_ALREADY, C_HAS_BALANCE, C_DONE, C_IO } status = C_NOT_FOUND;
-    CsvRewrite rw;
 
-    db_wrlock(DB_CUSTOMERS);
-    if (csv_rewrite_begin(&rw, CUSTOMERS_CSV, role_tmp_path(ROLE_CUSTOMER)) != 0) {
-        db_unlock(DB_CUSTOMERS);
+    Table t;
+    if (tbl_open(&t, TBL_CUSTOMERS) != 0) {
         send_message(sock, "Error opening file\n");
         return;
     }
-
-    char line[256];
-    if (!lr_next(&rw.in, line, sizeof(line))) line[0] = '\0';
-    sb_puts(&rw.out, role_csv_header(ROLE_CUSTOMER));
-
-    while (lr_next(&rw.in, line, sizeof(line))) {
-        AccountRecord r;
-        trim_string(line);
-        if (!parse_account_line(ROLE_CUSTOMER, line, &r)) {
-            if (line[0]) sb_appendf(&rw.out, "%s\n", line);
-            continue;
-        }
-        if (r.id == cid) {
+    AccountRecord r;
+    off_t off;
+    int f = acct_find(&t, ROLE_CUSTOMER, cid, &r, &off);
+    if (f < 0) status = C_IO;
+    if (f == 1) {
+        int lk = acct_lock(&t, ROLE_CUSTOMER, off, cid, &r);   /* lock only this customer's row */
+        if (lk < 0) status = C_IO;
+        if (lk == 1) {
             if (r.active == ACCOUNT_CLOSED)  status = C_ALREADY;
             else if (r.balance > 0.004)      status = C_HAS_BALANCE;
-            else { r.active = ACCOUNT_CLOSED; status = C_DONE; }
+            else {
+                RecWrite w;
+                r.active = ACCOUNT_CLOSED;
+                if (acct_stage(&w, &t, ROLE_CUSTOMER, off, &r) == 0 && rec_commit(&w, 1) == 0) {
+                    status = C_DONE;
+                    log_transaction(cid, "ACCOUNT_CLOSED", 0.0, 0.0);
+                } else {
+                    status = C_IO;
+                }
+            }
+            tbl_unlock_rec(&t, off);
         }
-        write_account_line(ROLE_CUSTOMER, &rw.out, &r);
     }
-
-    if (status == C_DONE) {
-        if (csv_rewrite_commit(&rw) != 0) status = C_IO;
-        else log_transaction(cid, "ACCOUNT_CLOSED", 0.0, 0.0);
-    } else {
-        csv_rewrite_abort(&rw);
-    }
-    db_unlock(DB_CUSTOMERS);
+    tbl_close(&t);
 
     switch (status) {
         case C_DONE:        send_message(sock, "Account closed\n"); break;

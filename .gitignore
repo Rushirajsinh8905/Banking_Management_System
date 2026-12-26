@@ -11,3 +11,9 @@ data/*.tmp
 
 # macOS
 .DS_Store
+
+# runtime / editor files
+data/journal.log
+.idea/
+.github/modernize/
+__MACOSX/

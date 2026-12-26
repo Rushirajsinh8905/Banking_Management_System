@@ -16,12 +16,17 @@ static void view_balance(int sock, int cid) {
     AccountRecord r;
     char msg[100];
 
-    db_rdlock(DB_CUSTOMERS);
-    int found = find_account_by_id(ROLE_CUSTOMER, cid, &r);
-    db_unlock(DB_CUSTOMERS);
+    int found = 0;
+    Table t;
+    if (tbl_open(&t, TBL_CUSTOMERS) == 0) {
+        off_t off;
+        if (acct_find(&t, ROLE_CUSTOMER, cid, &r, &off) == 1)
+            found = acct_read(&t, ROLE_CUSTOMER, off, cid, &r);   /* shared lock on this row only */
+        tbl_close(&t);
+    }
 
-    if (found) snprintf(msg, sizeof(msg), "Balance: %.2f\n", r.balance);
-    else       snprintf(msg, sizeof(msg), "Error: account not found\n");
+    if (found == 1) snprintf(msg, sizeof(msg), "Balance: %.2f\n", r.balance);
+    else            snprintf(msg, sizeof(msg), "Error: account not found\n");
     send_message(sock, msg);
 }
 
@@ -32,51 +37,40 @@ enum { OP_NOT_FOUND = 0, OP_OK, OP_INSUFFICIENT, OP_INACTIVE, OP_IO_ERROR,
 static void update_balance(int sock, int cid, double amount, int is_deposit) {
     int status = OP_NOT_FOUND;
     double new_balance = 0;
-    CsvRewrite rw;
 
-    db_wrlock(DB_CUSTOMERS);
-    if (csv_rewrite_begin(&rw, CUSTOMERS_CSV, role_tmp_path(ROLE_CUSTOMER)) != 0) {
-        db_unlock(DB_CUSTOMERS);
+    /* Record lock: only THIS customer's row is locked. Deposits/withdrawals of
+     * other customers run in parallel. */
+    Table t;
+    if (tbl_open(&t, TBL_CUSTOMERS) != 0) {
         send_message(sock, "Error opening file\n");
         return;
     }
-
-    char line[256];
-    if (!lr_next(&rw.in, line, sizeof(line))) line[0] = '\0';
-    sb_puts(&rw.out, role_csv_header(ROLE_CUSTOMER));
-
-    while (lr_next(&rw.in, line, sizeof(line))) {
-        AccountRecord r;
-        trim_string(line);
-        if (!parse_account_line(ROLE_CUSTOMER, line, &r)) {
-            if (line[0]) sb_appendf(&rw.out, "%s\n", line);  /* never drop unknown rows */
-            continue;
-        }
-        if (r.id == cid) {
-            if (r.active != ACCOUNT_ACTIVE) { status = OP_INACTIVE; break; }
-            if (is_deposit) {
-                r.balance += amount;
-            } else if (r.balance < amount) {
+    AccountRecord r;
+    off_t off;
+    if (acct_find(&t, ROLE_CUSTOMER, cid, &r, &off) == 1) {      /* 1. look up (no record lock held) */
+        int lk = acct_lock(&t, ROLE_CUSTOMER, off, cid, &r);     /* 2. lock + re-read the row */
+        if (lk == 1) {
+            if (r.active != ACCOUNT_ACTIVE) {
+                status = OP_INACTIVE;
+            } else if (!is_deposit && r.balance < amount) {
                 status = OP_INSUFFICIENT;
-                break;
             } else {
-                r.balance -= amount;
+                RecWrite w;
+                r.balance += is_deposit ? amount : -amount;
+                if (acct_stage(&w, &t, ROLE_CUSTOMER, off, &r) == 0 && rec_commit(&w, 1) == 0) {
+                    new_balance = r.balance;
+                    status = OP_OK;
+                    log_transaction(cid, is_deposit ? "DEPOSIT" : "WITHDRAWAL", amount, new_balance);
+                } else {
+                    status = OP_IO_ERROR;
+                }
             }
-            new_balance = r.balance;
-            status = OP_OK;
-        }
-        write_account_line(ROLE_CUSTOMER, &rw.out, &r);
-    }
-
-    if (status == OP_OK) {
-        if (csv_rewrite_commit(&rw) == 0)
-            log_transaction(cid, is_deposit ? "DEPOSIT" : "WITHDRAWAL", amount, new_balance);
-        else
+            tbl_unlock_rec(&t, off);                              /* 3. release */
+        } else if (lk < 0) {
             status = OP_IO_ERROR;
-    } else {
-        csv_rewrite_abort(&rw);
+        }
     }
-    db_unlock(DB_CUSTOMERS);
+    tbl_close(&t);
 
     char msg[BUFFER_SIZE];
     switch (status) {
@@ -109,57 +103,70 @@ static void transfer_funds(int sock, int cid) {
         return;
     }
 
-    int sender_found = 0, recipient_found = 0, status = OP_OK;
+    int status = OP_OK;
     double sender_balance = 0, recipient_balance = 0;
-    CsvRewrite rw;
 
-    db_wrlock(DB_CUSTOMERS);
-    if (csv_rewrite_begin(&rw, CUSTOMERS_CSV, role_tmp_path(ROLE_CUSTOMER)) != 0) {
-        db_unlock(DB_CUSTOMERS);
+    Table t;
+    if (tbl_open(&t, TBL_CUSTOMERS) != 0) {
         send_message(sock, "Error opening file\n");
         return;
     }
 
-    char line[256];
-    if (!lr_next(&rw.in, line, sizeof(line))) line[0] = '\0';
-    sb_puts(&rw.out, role_csv_header(ROLE_CUSTOMER));
+    AccountRecord s_rec, r_rec;
+    off_t s_off = 0, r_off = 0;
+    int s_locked = 0, r_locked = 0;
 
-    while (status == OP_OK && lr_next(&rw.in, line, sizeof(line))) {
-        AccountRecord r;
-        trim_string(line);
-        if (!parse_account_line(ROLE_CUSTOMER, line, &r)) {
-            if (line[0]) sb_appendf(&rw.out, "%s\n", line);
-            continue;
-        }
-        if (r.id == cid) {
-            sender_found = 1;
-            if (r.active != ACCOUNT_ACTIVE) status = OP_INACTIVE;
-            else if (r.balance < amount) status = OP_INSUFFICIENT;
-            else { r.balance -= amount; sender_balance = r.balance; }
-        } else if (r.id == recipient_id) {
-            recipient_found = 1;
-            if (r.active != ACCOUNT_ACTIVE) status = OP_RECIPIENT_INACTIVE;
-            else { r.balance += amount; recipient_balance = r.balance; }
-        }
-        write_account_line(ROLE_CUSTOMER, &rw.out, &r);
+    /* 1. look both rows up first (no record lock held while scanning) */
+    int sf = acct_find(&t, ROLE_CUSTOMER, cid, &s_rec, &s_off);
+    int rf = (sf == 1) ? acct_find(&t, ROLE_CUSTOMER, recipient_id, &r_rec, &r_off) : 0;
+    if (sf < 0 || rf < 0) status = OP_IO_ERROR;
+    else if (sf == 0) status = OP_NOT_FOUND;
+    else if (rf == 0) status = OP_NO_RECIPIENT;
+
+    /* 2. lock the two records in ASCENDING OFFSET order: two opposite transfers
+     *    (A->B and B->A) therefore take the locks in the same order: no deadlock. */
+    if (status == OP_OK) {
+        int s_first = (s_off < r_off);
+        off_t first = s_first ? s_off : r_off, second = s_first ? r_off : s_off;
+        int first_id = s_first ? cid : recipient_id, second_id = s_first ? recipient_id : cid;
+        AccountRecord *first_rec = s_first ? &s_rec : &r_rec, *second_rec = s_first ? &r_rec : &s_rec;
+        int *first_flag = s_first ? &s_locked : &r_locked, *second_flag = s_first ? &r_locked : &s_locked;
+
+        int a = acct_lock(&t, ROLE_CUSTOMER, first, first_id, first_rec);
+        if (a == 1) *first_flag = 1;
+        int b = (a == 1) ? acct_lock(&t, ROLE_CUSTOMER, second, second_id, second_rec) : a;
+        if (b == 1) *second_flag = 1;
+        if (a < 0 || b < 0) status = OP_IO_ERROR;
+        else if (a == 0 || b == 0) status = (a == 0 ? (s_first ? OP_NOT_FOUND : OP_NO_RECIPIENT)
+                                                    : (s_first ? OP_NO_RECIPIENT : OP_NOT_FOUND));
     }
 
-    if (status == OP_OK && !sender_found)    status = OP_NOT_FOUND;
-    if (status == OP_OK && !recipient_found) status = OP_NO_RECIPIENT;
-
+    /* 3. check + change both rows (all-or-nothing through the journal) */
     if (status == OP_OK) {
-        if (csv_rewrite_commit(&rw) == 0) {
-            /* Both rows are updated in ONE atomic rename -> money can never be
-             * debited without being credited. */
+        if (s_rec.active != ACCOUNT_ACTIVE)      status = OP_INACTIVE;
+        else if (s_rec.balance < amount)         status = OP_INSUFFICIENT;
+        else if (r_rec.active != ACCOUNT_ACTIVE) status = OP_RECIPIENT_INACTIVE;
+    }
+    if (status == OP_OK) {
+        RecWrite w[2];
+        s_rec.balance -= amount;
+        r_rec.balance += amount;
+        if (acct_stage(&w[0], &t, ROLE_CUSTOMER, s_off, &s_rec) != 0 ||
+            acct_stage(&w[1], &t, ROLE_CUSTOMER, r_off, &r_rec) != 0 ||
+            rec_commit(w, 2) != 0) {
+            status = OP_IO_ERROR;
+        } else {
+            sender_balance = s_rec.balance;
+            recipient_balance = r_rec.balance;
             log_transaction(cid, "TRANSFER_OUT", amount, sender_balance);
             log_transaction(recipient_id, "TRANSFER_IN", amount, recipient_balance);
-        } else {
-            status = OP_IO_ERROR;
         }
-    } else {
-        csv_rewrite_abort(&rw);
     }
-    db_unlock(DB_CUSTOMERS);
+
+    if (s_locked) tbl_unlock_rec(&t, s_off);
+    if (r_locked) tbl_unlock_rec(&t, r_off);
+    tbl_close(&t);
+    (void)recipient_balance;
 
     switch (status) {
         case OP_OK:
@@ -217,22 +224,14 @@ static void apply_loan(int sock, int cid) {
         return;
     }
 
-    int loan_id = -1;
-
-    /* id generation + append under ONE write lock, otherwise two customers
-     * applying at the same moment could get the same loan id. */
-    db_wrlock(DB_LOANS);
-    loan_id = get_next_id_csv(LOANS_CSV);
-    LoanRecord l = { .loan_id = loan_id, .customer_id = cid, .amount = amount,
-                     .tenure = tenure };
+    /* id generation + append happen under the table's APPEND lock (one byte), so two
+     * customers applying at the same moment can never get the same loan id, while
+     * other loans can still be read or approved. */
+    LoanRecord l = { .customer_id = cid, .amount = amount, .tenure = tenure };
     safe_copy(l.type, loan_type, sizeof(l.type));
     safe_copy(l.status, "pending", sizeof(l.status));
     safe_copy(l.assigned, "unassigned", sizeof(l.assigned));
-    char loan_line[256];
-    format_loan_line(loan_line, sizeof(loan_line), &l);
-    if (append_line(LOANS_CSV, loan_line) != 0)      /* open + write + fsync */
-        loan_id = -1;
-    db_unlock(DB_LOANS);
+    int loan_id = (loan_create(&l) == 0) ? l.loan_id : -1;
 
     if (loan_id < 0) {
         send_message(sock, "Error submitting loan\n");
@@ -251,24 +250,23 @@ static void check_loan_status(int sock, int cid) {
                      "Loan ID | Amount       | Type       | Tenure | Status    | Assigned To\n"
                      "---------------------------------------------------------------------\n");
 
-    db_rdlock(DB_LOANS);
-    LineReader lr;
-    if (lr_open(&lr, LOANS_CSV) == 0) {
-        char line[300];
-        if (lr_next(&lr, line, sizeof(line))) {
-            while (lr_next(&lr, line, sizeof(line))) {
+    Table t;
+    if (tbl_open(&t, TBL_LOANS) == 0) {
+        LineReader lr;
+        if (rows_begin(&t, &lr) == 0) {                  /* lock-free snapshot */
+            char line[REC_BUF_MAX];
+            while (row_next(&t, &lr, line, sizeof(line))) {
                 LoanRecord l;
-                trim_string(line);
                 if (parse_loan_line(line, &l) && l.customer_id == cid) {
                     sb_appendf(&out, "%7d | %12.2f | %-10s | %6d | %-9s | %-12s\n",
                                l.loan_id, l.amount, l.type, l.tenure, l.status, l.assigned);
                     count++;
                 }
             }
+            lr_close(&lr);
         }
-        lr_close(&lr);
+        tbl_close(&t);
     }
-    db_unlock(DB_LOANS);
 
     if (count == 0) sb_appendf(&out, "No loan applications found\n");
     if (out.data) send_message(sock, out.data);
@@ -290,12 +288,7 @@ static void add_feedback(int sock, int cid) {
     f.customer_id = cid;
     safe_copy(f.message, buf, sizeof(f.message));   /* commas sanitised on write */
 
-    db_wrlock(DB_FEEDBACK);
-    f.id = get_next_id_csv(FEEDBACK_CSV);
-    char fb_line[320];
-    format_feedback_line(fb_line, sizeof(fb_line), &f);
-    int fb_ok = (append_line(FEEDBACK_CSV, fb_line) == 0);   /* open + write + fsync */
-    db_unlock(DB_FEEDBACK);
+    int fb_ok = (fb_create(&f) == 0);   /* append lock: next id + write */
 
     send_message(sock, fb_ok ? "Feedback submitted successfully\n" : "Error saving feedback\n");
 }
@@ -307,11 +300,12 @@ static void view_transactions(int sock, int cid) {
 
     sb_appendf(&out, "\n=== Transaction History ===\n");
 
-    db_rdlock(DB_TRANSACTIONS);
-    LineReader lr;
-    if (lr_open(&lr, TRANSACTIONS_CSV) == 0) {
-        char line[256];
-        if (lr_next(&lr, line, sizeof(line))) {
+    Table t;
+    if (tbl_open(&t, TBL_TRANSACTIONS) == 0) {
+        LineReader lr;
+        if (tbl_load(&t, &lr) == 0) {
+            char line[256];
+            lr_next(&lr, line, sizeof(line));            /* header */
             while (lr_next(&lr, line, sizeof(line))) {
                 int customer_id;
                 char type[20], timestamp[50];
@@ -325,10 +319,10 @@ static void view_transactions(int sock, int cid) {
                     count++;
                 }
             }
+            lr_close(&lr);
         }
-        lr_close(&lr);
+        tbl_close(&t);
     }
-    db_unlock(DB_TRANSACTIONS);
 
     if (count == 0) sb_appendf(&out, "No transactions found\n");
     if (out.data) send_message(sock, out.data);

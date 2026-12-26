@@ -1,13 +1,13 @@
 # Banking Management System Makefile
-# Works on macOS (clang via the `gcc` shim from Xcode Command Line Tools) and Linux.
+# Linux only (v4 uses fcntl OFD record locks, which macOS does not have). Needs gcc and make.
 
 CC      = gcc
 CFLAGS  = -g -std=gnu11 -Wall -Wextra -pthread
-LDFLAGS = -pthread
+LDFLAGS = -pthread -lm
 
 # Source files
 SERVER_SRC = server.c signals.c auth.c records.c customer.c employee.c manager.c \
-             admin.c utils.c session_manager.c
+             admin.c utils.c session_manager.c storage.c
 CLIENT_SRC = client.c
 HEADERS    = $(wildcard *.h)
 
@@ -47,6 +47,7 @@ reset-ipc:
 # !!! WARNING: overwrites ALL data files with fresh sample data !!!
 setup:
 	@mkdir -p data
+	@rm -f data/journal.log
 	@echo "id,username,password,balance,active" > data/customers.csv
 	@echo "1,customer1,pass123,1000.00,1" >> data/customers.csv
 	@echo "2,customer2,pass123,2000.00,1" >> data/customers.csv

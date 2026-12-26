@@ -28,132 +28,113 @@ static void add_employee(int sock) {
     }
     safe_copy(password, buf, sizeof(password));
 
-    int new_id = -1;
+    AccountRecord r = { .active = 1 };
+    safe_copy(r.username, username, sizeof(r.username));
+    safe_copy(r.password, password, sizeof(r.password));
+    int cr = acct_create(ROLE_EMPLOYEE, &r);      /* append lock: dup check + id + write */
+    int new_id = r.id;
     const char *err = NULL;
-
-    db_wrlock(DB_EMPLOYEES);
-    if (find_account_by_username(ROLE_EMPLOYEE, username, NULL)) {
-        err = "Username already exists\n";
-    } else {
-        new_id = get_next_id_csv(EMPLOYEES_CSV);
-        AccountRecord r = { .id = new_id };
-        safe_copy(r.username, username, sizeof(r.username));
-        safe_copy(r.password, password, sizeof(r.password));
-        char acc_line[256];
-        format_account_line(ROLE_EMPLOYEE, acc_line, sizeof(acc_line), &r);
-        if (append_line(EMPLOYEES_CSV, acc_line) != 0)      /* open + write + fsync */
-            err = "Error saving employee\n";
-    }
-    db_unlock(DB_EMPLOYEES);
+    if (cr == 0)     err = "Username already exists\n";
+    else if (cr < 0) err = "Error saving employee\n";
 
     if (err) { send_message(sock, err); return; }
     snprintf(buf, sizeof(buf), "Employee created! ID: %d\n", new_id);
     send_message(sock, buf);
 }
 
-/* Starts a rewrite of role's CSV that copies every row except `id`.
- * Caller holds the write lock and must commit or abort `rw`. */
-static int begin_remove_row(int role, int id, CsvRewrite *rw) {
-    if (csv_rewrite_begin(rw, role_csv_path(role), role_tmp_path(role)) != 0) return -1;
-
-    char line[256];
-    if (!lr_next(&rw->in, line, sizeof(line))) line[0] = '\0';
-    sb_puts(&rw->out, role_csv_header(role));
-
-    while (lr_next(&rw->in, line, sizeof(line))) {
-        AccountRecord r;
-        trim_string(line);
-        if (parse_account_line(role, line, &r)) {
-            if (r.id != id) write_account_line(role, &rw->out, &r);
-        } else if (line[0]) {
-            sb_appendf(&rw->out, "%s\n", line);
-        }
-    }
-    return 0;
-}
-
-static int append_account(int role, const AccountRecord *r) {
-    char line[256];
-    format_account_line(role, line, sizeof(line), r);
-    return append_line(role_csv_path(role), line);
-}
-
 /* Pending loans assigned to an employee who is being promoted would be stuck
  * forever (the employee ID disappears). Put them back to "unassigned" so a
- * manager can re-assign them. Caller holds db_wrlock(DB_LOANS).
- * Returns number of loans changed, -1 on error. */
+ * manager can re-assign them. Only the affected loan ROWS are locked, one at a
+ * time. Returns number of loans changed, -1 on error. */
 static int unassign_pending_loans(int eid) {
     char emp_id_str[20];
     snprintf(emp_id_str, sizeof(emp_id_str), "%d", eid);
 
-    CsvRewrite rw;
-    if (csv_rewrite_begin(&rw, LOANS_CSV, LOANS_TMP) != 0) return -1;
+    Table t;
+    if (tbl_open(&t, TBL_LOANS) != 0) return -1;
 
-    char line[300];
-    int changed = 0;
-    if (!lr_next(&rw.in, line, sizeof(line))) line[0] = '\0';
-    sb_puts(&rw.out, LOANS_HEADER);
-
-    while (lr_next(&rw.in, line, sizeof(line))) {
+    int ids[4096], n = 0, changed = 0, rc = 0;
+    LineReader lr;
+    if (rows_begin(&t, &lr) != 0) { tbl_close(&t); return -1; }
+    char line[REC_BUF_MAX];
+    while (n < 4096 && row_next(&t, &lr, line, sizeof(line))) {
         LoanRecord l;
-        trim_string(line);
-        if (!parse_loan_line(line, &l)) {
-            if (line[0]) sb_appendf(&rw.out, "%s\n", line);
-            continue;
-        }
-        if (strcmp(l.assigned, emp_id_str) == 0 && strcmp(l.status, "pending") == 0) {
-            safe_copy(l.assigned, "unassigned", sizeof(l.assigned));
-            changed++;
-        }
-        write_loan_line(&rw.out, &l);
+        if (parse_loan_line(line, &l) && strcmp(l.assigned, emp_id_str) == 0 &&
+            strcmp(l.status, "pending") == 0) ids[n++] = l.loan_id;
     }
+    lr_close(&lr);
 
-    if (changed == 0) { csv_rewrite_abort(&rw); return 0; }
-    return csv_rewrite_commit(&rw) == 0 ? changed : -1;
+    for (int i = 0; i < n && rc == 0; i++) {
+        LoanRecord l;
+        off_t off;
+        if (loan_find(&t, ids[i], &l, &off) != 1) continue;
+        int lk = loan_lock(&t, off, ids[i], &l);
+        if (lk < 0) { rc = -1; break; }
+        if (lk == 0) continue;
+        if (strcmp(l.assigned, emp_id_str) == 0 && strcmp(l.status, "pending") == 0) {
+            RecWrite w;
+            safe_copy(l.assigned, "unassigned", sizeof(l.assigned));
+            if (loan_stage(&w, &t, off, &l) == 0 && rec_commit(&w, 1) == 0) changed++;
+            else rc = -1;
+        }
+        tbl_unlock_rec(&t, off);
+    }
+    tbl_close(&t);
+    return rc == 0 ? changed : -1;
 }
 
-/* Moves an account from one staff file to the other.
- * FIX: the old version did this with NO locks. Locks are taken in the global order:
- * LOANS < EMPLOYEES < MANAGERS - the same for promote AND demote, so the two
- * operations can never deadlock each other. */
+/* Moves an account from one staff file to the other (promote / demote).
+ * Locks: target table APPEND lock first, then the SOURCE record. The removal
+ * (tombstone "-<id>" in the source) and the new row in the target are written
+ * in ONE journal entry: after a crash the person is in exactly one of the two
+ * files. Same order for both directions. */
 static void move_staff(int sock, int from_role, int to_role, int id) {
     AccountRecord rec;
-    CsvRewrite rw;
     char msg[BUFFER_SIZE];
     int promoting = (from_role == ROLE_EMPLOYEE);
     int new_id = -1, loans_reset = 0;
     const char *err = NULL;
 
-    if (promoting) db_wrlock(DB_LOANS);
-    db_wrlock(DB_EMPLOYEES);
-    db_wrlock(DB_MANAGERS);
+    Table src, dst;
+    if (tbl_open(&src, role_tbl(from_role)) != 0) { send_message(sock, "Error opening file\n"); return; }
+    if (tbl_open(&dst, role_tbl(to_role)) != 0)   { tbl_close(&src); send_message(sock, "Error opening file\n"); return; }
 
-    if (!find_account_by_id(from_role, id, &rec)) {
-        err = promoting ? "Employee not found\n" : "Manager not found\n";
-    } else if (find_account_by_username(to_role, rec.username, NULL)) {
-        err = "An account with that username already exists in the target role\n";
-    } else if (begin_remove_row(from_role, id, &rw) != 0) {
-        err = "Error opening file\n";
-    } else {
-        AccountRecord moved = rec;
-        new_id = get_next_id_csv(role_csv_path(to_role));
-        moved.id = new_id;
-
-        if (append_account(to_role, &moved) != 0) {
-            csv_rewrite_abort(&rw);
-            err = "Error writing target file\n";
-        } else if (csv_rewrite_commit(&rw) != 0) {
-            err = "Error saving changes\n";
-        } else if (promoting) {
-            loans_reset = unassign_pending_loans(id);
+    off_t s_off;
+    int f = acct_find(&src, from_role, id, &rec, &s_off);          /* look up first */
+    if (f < 0) err = "Error opening file\n";
+    else if (f == 0) err = promoting ? "Employee not found\n" : "Manager not found\n";
+    else if (tbl_lock_append(&dst) != 0) err = "Error opening file\n";
+    else {
+        int taken = acct_rename_check(&dst, to_role, rec.username, -1);
+        int lk = (taken == 0) ? acct_lock(&src, from_role, s_off, id, &rec) : -2;
+        if (taken < 0) err = "Error opening file\n";
+        else if (taken == 1) err = "An account with that username already exists in the target role\n";
+        else if (lk == 0) err = promoting ? "Employee not found\n" : "Manager not found\n";
+        else if (lk < 0) err = "Error opening file\n";
+        else {
+            AccountRecord moved = rec;
+            int nid = tbl_next_id(&dst);
+            off_t end = tbl_end(&dst);
+            RecWrite w[2];
+            moved.id = nid;
+            if (nid < 0 || end < 0 ||
+                rec_stage_tombstone(&w[0], &src, s_off, id) != 0 ||
+                acct_stage(&w[1], &dst, to_role, end, &moved) != 0 ||
+                rec_commit(w, 2) != 0) {
+                err = "Error saving changes\n";
+            } else {
+                new_id = nid;
+            }
+            tbl_unlock_rec(&src, s_off);
         }
+        tbl_unlock_append(&dst);
     }
-
-    db_unlock(DB_MANAGERS);
-    db_unlock(DB_EMPLOYEES);
-    if (promoting) db_unlock(DB_LOANS);
+    tbl_close(&dst);
+    tbl_close(&src);
 
     if (err) { send_message(sock, err); return; }
+
+    if (promoting) loans_reset = unassign_pending_loans(id);   /* after the move, no staff lock held */
 
     if (promoting) {
         snprintf(msg, sizeof(msg),

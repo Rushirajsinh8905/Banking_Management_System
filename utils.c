@@ -1,5 +1,6 @@
 #include "utils.h"
 #include "common.h"
+#include "storage.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -22,20 +23,6 @@
 #else
 #define SEND_FLAGS 0
 #endif
-
-/* ------------------------------------------------------------------------- */
-/* Per-file read/write locks                                                 */
-/* ------------------------------------------------------------------------- */
-static pthread_rwlock_t db_locks[DB_COUNT] = {
-    PTHREAD_RWLOCK_INITIALIZER, PTHREAD_RWLOCK_INITIALIZER,
-    PTHREAD_RWLOCK_INITIALIZER, PTHREAD_RWLOCK_INITIALIZER,
-    PTHREAD_RWLOCK_INITIALIZER, PTHREAD_RWLOCK_INITIALIZER,
-    PTHREAD_RWLOCK_INITIALIZER
-};
-
-void db_rdlock(DbFile f) { pthread_rwlock_rdlock(&db_locks[f]); }
-void db_wrlock(DbFile f) { pthread_rwlock_wrlock(&db_locks[f]); }
-void db_unlock(DbFile f) { pthread_rwlock_unlock(&db_locks[f]); }
 
 /* ------------------------------------------------------------------------- */
 /* Socket I/O                                                                */
@@ -92,38 +79,6 @@ int read_input(int sock, char *buffer, int size) {
     buffer[len] = '\0';
     trim_string(buffer);
     return 1;
-}
-
-/* ------------------------------------------------------------------------- */
-/* fcntl advisory locking                                                    */
-/* ------------------------------------------------------------------------- */
-int lock_file(int fd, int lock_type) {
-    struct flock lock;
-    memset(&lock, 0, sizeof(lock));
-    lock.l_type = (short)lock_type;
-    lock.l_whence = SEEK_SET;
-    lock.l_start = 0;
-    lock.l_len = 0;                                 /* whole file */
-
-    while (fcntl(fd, F_SETLKW, &lock) == -1) {
-        if (errno == EINTR) continue;               /* wait was interrupted */
-        log_err("Error acquiring lock: %s\n", strerror(errno));
-        return -1;
-    }
-    return 0;
-}
-
-int unlock_file(int fd) {
-    struct flock lock;
-    memset(&lock, 0, sizeof(lock));
-    lock.l_type = F_UNLCK;
-    lock.l_whence = SEEK_SET;
-
-    if (fcntl(fd, F_SETLK, &lock) == -1) {
-        log_err("Error releasing lock: %s\n", strerror(errno));
-        return -1;
-    }
-    return 0;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -231,82 +186,6 @@ void lr_close(LineReader *lr) {
 }
 
 /* ------------------------------------------------------------------------- */
-/* CSV rewrite: build new content in memory, then write+fsync+rename         */
-/* ------------------------------------------------------------------------- */
-int csv_rewrite_begin(CsvRewrite *rw, const char *path, const char *tmp_path) {
-    memset(rw, 0, sizeof(*rw));
-    rw->fd = -1;
-    rw->path = path;
-    rw->tmp = tmp_path;
-    sb_init(&rw->out);
-
-    rw->fd = open(path, O_RDWR);
-    if (rw->fd == -1) return -1;
-
-    if (lock_file(rw->fd, F_WRLCK) == -1) {
-        close(rw->fd);
-        return -1;
-    }
-
-    if (lr_from_fd(&rw->in, rw->fd) != 0) {
-        unlock_file(rw->fd);
-        close(rw->fd);
-        return -1;
-    }
-    return 0;
-}
-
-/* fsync() the directory that holds `path`, so the rename() itself survives a
- * power failure (the file data was already fsync'ed). Best effort. */
-static void fsync_parent_dir(const char *path) {
-    char dir[256];
-    snprintf(dir, sizeof(dir), "%s", path);
-    char *slash = strrchr(dir, '/');
-    if (slash) *slash = '\0'; else snprintf(dir, sizeof(dir), ".");
-
-    int dfd = open(dir, O_RDONLY);
-    if (dfd == -1) return;
-    fsync(dfd);
-    close(dfd);
-}
-
-int csv_rewrite_commit(CsvRewrite *rw) {
-    int ok = 1;
-
-    lr_close(&rw->in);
-
-    int tfd = open(rw->tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (tfd == -1) {
-        ok = 0;
-    } else {
-        if (rw->out.len > 0 && write_all(tfd, rw->out.data, rw->out.len) != 0) ok = 0;
-        if (ok && fsync(tfd) != 0) ok = 0;          /* data really on disk */
-        if (close(tfd) != 0) ok = 0;
-    }
-
-    /* rename() is atomic: readers see either the old or the new file, never
-     * a half-written one - even if the server is killed right here. */
-    if (ok && rename(rw->tmp, rw->path) != 0) {
-        log_err("rename: %s\n", strerror(errno));
-        ok = 0;
-    }
-    if (ok) fsync_parent_dir(rw->path);
-    if (!ok) unlink(rw->tmp);
-
-    sb_free(&rw->out);
-    unlock_file(rw->fd);
-    close(rw->fd);
-    return ok ? 0 : -1;
-}
-
-void csv_rewrite_abort(CsvRewrite *rw) {
-    lr_close(&rw->in);
-    sb_free(&rw->out);
-    unlock_file(rw->fd);
-    close(rw->fd);
-}
-
-/* ------------------------------------------------------------------------- */
 /* String buffer                                                             */
 /* ------------------------------------------------------------------------- */
 void sb_init(StrBuf *sb) {
@@ -352,26 +231,6 @@ void sb_free(StrBuf *sb) {
 /* Misc helpers                                                              */
 /* ------------------------------------------------------------------------- */
 
-/* Caller must hold the write lock of the file, otherwise two threads could
- * compute the same "next id". */
-int get_next_id_csv(const char *csv_path) {
-    LineReader lr;
-    if (lr_open(&lr, csv_path) != 0) return 1;
-
-    char line[512];
-    int max_id = 0;
-
-    if (lr_next(&lr, line, sizeof(line))) {         /* skip header */
-        while (lr_next(&lr, line, sizeof(line))) {
-            int id;
-            if (sscanf(line, "%d,", &id) == 1 && id > max_id) max_id = id;
-        }
-    }
-
-    lr_close(&lr);
-    return max_id + 1;
-}
-
 /* Trims whitespace on both ends, in place. */
 void trim_string(char *str) {
     size_t len = strlen(str);
@@ -411,14 +270,28 @@ void sanitize_free_text(char *s) {
 
 /* Strict number parsing: rejects "abc", "12abc", "nan", "inf", negatives. */
 int parse_amount(const char *s, double *out, int allow_zero) {
+    /* v4.1: strict money format  digits[.d|.dd]  (optionally surrounded by blanks).
+     * More than two decimals would be rounded differently on the two sides of a
+     * transfer (money created or destroyed), so it is rejected instead. */
+    while (*s == ' ' || *s == '\t') s++;
+    const char *p = s;
+    int int_digits = 0, frac_digits = 0;
+    while (*p >= '0' && *p <= '9') { p++; int_digits++; }
+    if (int_digits == 0 || int_digits > 12) return 0;
+    if (*p == '.') {
+        p++;
+        while (*p >= '0' && *p <= '9') { p++; frac_digits++; }
+        if (frac_digits < 1 || frac_digits > 2) return 0;
+    }
+    const char *e = p;
+    while (*e == ' ' || *e == '\t') e++;
+    if (*e != '\0') return 0;
+
     char *end;
     errno = 0;
     double v = strtod(s, &end);
-
-    if (end == s || errno != 0) return 0;
-    while (*end == ' ' || *end == '\t') end++;
-    if (*end != '\0') return 0;
-    if (!isfinite(v)) return 0;
+    if (end == s || errno != 0 || !isfinite(v)) return 0;
+    v = round(v * 100.0) / 100.0;                   /* exact cents */
     if (allow_zero ? (v < 0) : (v <= 0)) return 0;
     if (v > MAX_AMOUNT) return 0;
 
@@ -448,27 +321,20 @@ void current_timestamp(char *buf, size_t size) {
     strftime(buf, size, "%Y-%m-%d %H:%M:%S", &tm_now);
 }
 
-int append_line(const char *path, const char *line) {
-    int fd = open(path, O_WRONLY | O_APPEND);
-    if (fd == -1) return -1;
-
-    int rc = write_all(fd, line, strlen(line));
-    if (rc == 0) rc = fsync(fd);                /* data really on disk before we say "ok" */
-    close(fd);
-    return rc;
-}
-
-/* The caller (deposit/withdraw/transfer/loan credit) holds the customers lock
- * while calling this, so the balance change and its passbook line are done in
- * one locked section. Lock order: CUSTOMERS < TRANSACTIONS (see utils.h). */
+/* Passbook line. The caller still holds the record lock of the customer, so
+ * the balance change and its passbook line stay in the same order for that
+ * account. Lock order: CUSTOMERS record < TRANSACTIONS append lock. */
 int log_transaction(int cid, const char *type, double amt, double balance_after) {
     char ts[32], line[160];
     current_timestamp(ts, sizeof(ts));
     snprintf(line, sizeof(line), "%d,%s,%.2f,%.2f,%s\n", cid, type, amt, balance_after, ts);
 
-    db_wrlock(DB_TRANSACTIONS);
-    int rc = append_line(DATA_DIR "/transactions.csv", line);
-    db_unlock(DB_TRANSACTIONS);
+    Table t;
+    int rc = -1;
+    if (tbl_open(&t, TBL_TRANSACTIONS) == 0) {
+        rc = tbl_append_text(&t, line);      /* append lock + pwrite at end + fsync */
+        tbl_close(&t);
+    }
 
     if (rc != 0)
         log_err("[ALERT] passbook write FAILED: customer %d %s %.2f (balance already changed)\n",

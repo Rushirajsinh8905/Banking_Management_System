@@ -14,13 +14,9 @@ int authenticate(int role, const char *username, const char *password, int *user
     if (!role_is_valid(role)) return AUTH_FAIL;
 
     AccountRecord rec;
-    int found;
+    int found = acct_peek_name(role, username, &rec);      /* lock-free lookup */
 
-    db_rdlock(role_db(role));
-    found = find_account_by_username(role, username, &rec);
-    db_unlock(role_db(role));
-
-    if (!found || strcmp(rec.password, password) != 0) return AUTH_FAIL;
+    if (found != 1 || strcmp(rec.password, password) != 0) return AUTH_FAIL;
     if (role == ROLE_CUSTOMER && rec.active == ACCOUNT_CLOSED) return AUTH_CLOSED;
     if (role == ROLE_CUSTOMER && rec.active != ACCOUNT_ACTIVE) return AUTH_INACTIVE;
 
@@ -51,42 +47,28 @@ void change_password(int sock, int role, int id) {
     }
     safe_copy(new_pass, buf, sizeof(new_pass));
 
-    DbFile db = role_db(role);
-    CsvRewrite rw;
-    int found = 0, ok;
-
-    db_wrlock(db);
-    if (csv_rewrite_begin(&rw, role_csv_path(role), role_tmp_path(role)) != 0) {
-        db_unlock(db);
-        send_message(sock, "Error opening file\n");
-        return;
-    }
-
-    char line[256];
-    if (!lr_next(&rw.in, line, sizeof(line))) line[0] = '\0';   /* header */
-    sb_puts(&rw.out, role_csv_header(role));
-
-    while (lr_next(&rw.in, line, sizeof(line))) {
+    /* Record lock: only THIS account's row is locked; every other user keeps working. */
+    enum { P_OK, P_WRONG, P_IO } st = P_IO;
+    Table t;
+    if (tbl_open(&t, role_tbl(role)) == 0) {
         AccountRecord r;
-        trim_string(line);
-        if (!parse_account_line(role, line, &r)) {
-            if (line[0]) sb_appendf(&rw.out, "%s\n", line);   /* keep, don't lose data */
-            continue;
+        off_t off;
+        if (acct_find(&t, role, id, &r, &off) == 1 && acct_lock(&t, role, off, id, &r) == 1) {
+            if (strcmp(r.password, old_pass) != 0) {
+                st = P_WRONG;
+            } else {
+                RecWrite w;
+                safe_copy(r.password, new_pass, sizeof(r.password));
+                if (acct_stage(&w, &t, role, off, &r) == 0 && rec_commit(&w, 1) == 0) st = P_OK;
+            }
+            tbl_unlock_rec(&t, off);
         }
-        if (r.id == id && strcmp(r.password, old_pass) == 0) {
-            safe_copy(r.password, new_pass, sizeof(r.password));
-            found = 1;
-        }
-        write_account_line(role, &rw.out, &r);
+        tbl_close(&t);
     }
 
-    if (found) ok = (csv_rewrite_commit(&rw) == 0);
-    else { csv_rewrite_abort(&rw); ok = 1; }
-    db_unlock(db);
-
-    if (!ok)          send_message(sock, "Error saving changes\n");
-    else if (found)   send_message(sock, "Password changed successfully\n");
-    else              send_message(sock, "Incorrect password\n");
+    if (st == P_IO)         send_message(sock, "Error saving changes\n");
+    else if (st == P_OK)    send_message(sock, "Password changed successfully\n");
+    else                    send_message(sock, "Incorrect password\n");
 }
 
 /* Used by Employee (customers) and Admin (customers + employees).
@@ -101,7 +83,6 @@ void modify_account_details(int sock, int role) {
     char new_user[FIELD_MAX] = "", new_pass[FIELD_MAX] = "";
     int id;
     const char *label = role_name(role);
-    DbFile db = role_db(role);
 
     snprintf(buf, sizeof(buf), "Enter %s ID: ", label);
     send_message(sock, buf);
@@ -111,10 +92,8 @@ void modify_account_details(int sock, int role) {
         return;
     }
 
-    db_rdlock(db);
-    int exists = find_account_by_id(role, id, NULL);
-    db_unlock(db);
-    if (!exists) {
+    int exists = acct_peek_id(role, id, NULL);
+    if (exists != 1) {
         snprintf(buf, sizeof(buf), "%s not found\n", label);
         send_message(sock, buf);
         return;
@@ -139,41 +118,43 @@ void modify_account_details(int sock, int role) {
         return;
     }
 
-    const char *result;
-    CsvRewrite rw;
-
-    db_wrlock(db);
-    AccountRecord other;
-    if (new_user[0] && find_account_by_username(role, new_user, &other) && other.id != id) {
-        result = "Username already taken\n";
-    } else if (csv_rewrite_begin(&rw, role_csv_path(role), role_tmp_path(role)) != 0) {
+    /* The append lock makes "is the new username free?" and the rename one step
+     * (account creation and other renames wait). Then ONLY this record is locked. */
+    const char *result = "Error saving changes\n";
+    Table t;
+    if (tbl_open(&t, role_tbl(role)) != 0) {
         result = "Error opening file\n";
     } else {
-        char line[256];
-        int found = 0;
-        if (!lr_next(&rw.in, line, sizeof(line))) line[0] = '\0';
-        sb_puts(&rw.out, role_csv_header(role));
-
-        while (lr_next(&rw.in, line, sizeof(line))) {
+        int have_append = 0;
+        if (new_user[0]) {
+            if (tbl_lock_append(&t) == 0) have_append = 1;
+        }
+        int taken = (new_user[0] && have_append) ? acct_rename_check(&t, role, new_user, id) : 0;
+        if (new_user[0] && !have_append) {
+            /* could not get the append lock: result stays "Error saving changes" */
+        } else if (taken) {
+            result = "Username already taken\n";
+        } else {
             AccountRecord r;
-            trim_string(line);
-            if (!parse_account_line(role, line, &r)) {
-                if (line[0]) sb_appendf(&rw.out, "%s\n", line);
-                continue;
-            }
-            if (r.id == id) {
+            off_t off;
+            int fr = have_append ? acct_find_ap(&t, role, id, &r, &off)   /* keeps the append lock */
+                                 : acct_find(&t, role, id, &r, &off);
+            if (fr != 1) {
+                result = "Record disappeared, nothing changed\n";
+            } else if (acct_lock(&t, role, off, id, &r) != 1) {
+                result = "Record disappeared, nothing changed\n";
+            } else {
+                RecWrite w;
                 if (new_user[0]) safe_copy(r.username, new_user, sizeof(r.username));
                 if (new_pass[0]) safe_copy(r.password, new_pass, sizeof(r.password));
-                found = 1;
+                if (acct_stage(&w, &t, role, off, &r) == 0 && rec_commit(&w, 1) == 0)
+                    result = (role == ROLE_CUSTOMER) ? "Customer updated\n" : "Employee updated\n";
+                tbl_unlock_rec(&t, off);
             }
-            write_account_line(role, &rw.out, &r);
         }
-
-        if (!found) { csv_rewrite_abort(&rw); result = "Record disappeared, nothing changed\n"; }
-        else if (csv_rewrite_commit(&rw) != 0) result = "Error saving changes\n";
-        else result = (role == ROLE_CUSTOMER) ? "Customer updated\n" : "Employee updated\n";
+        if (have_append) tbl_unlock_append(&t);
+        tbl_close(&t);
     }
-    db_unlock(db);
 
     send_message(sock, result);
 }

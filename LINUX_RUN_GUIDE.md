@@ -1,4 +1,4 @@
-# Linux Run Guide - Banking Management System (v3)
+# Linux Run Guide - Banking Management System (v4.4)
 
 A step-by-step guide for running, testing and demonstrating this project on
 **Ubuntu / Linux**. Every command and every output shown here was taken from the
@@ -38,12 +38,12 @@ python3 --version  # prints something like: Python 3.x.x
 
 ## 2. Extract the ZIP and enter the project folder
 
-Put `Banking-Management-System-v3.zip` in your home folder (or any folder), then:
+Put `Banking-Management-System-v4.4.zip` in your home folder (or any folder), then:
 
 ```bash
 cd ~                                   # or the folder that contains the ZIP
-unzip Banking-Management-System-v3.zip
-cd Banking-Management-System-v3
+unzip Banking-Management-System-v4.4.zip
+cd Banking-Management-System-v4.4
 ls
 ```
 
@@ -59,7 +59,7 @@ signals.h  tests  utils.c  utils.h
 
 **Every command in this guide must be run from
 this folder.** If you see `make: *** No targets specified and no makefile found`,
-you are in the wrong folder: run `cd ~/Banking-Management-System-v3` (adjust the path to
+you are in the wrong folder: run `cd ~/Banking-Management-System-v4.4` (adjust the path to
 where you extracted it).
 
 ---
@@ -74,7 +74,7 @@ make
 Expected output (no warnings):
 
 ```
-gcc -g -std=gnu11 -Wall -Wextra -pthread server.c signals.c auth.c records.c customer.c employee.c manager.c admin.c utils.c session_manager.c -o server -pthread
+gcc -g -std=gnu11 -Wall -Wextra -pthread server.c signals.c auth.c records.c customer.c employee.c manager.c admin.c utils.c session_manager.c storage.c -o server -pthread
 gcc -g -std=gnu11 -Wall -Wextra -pthread client.c -o client
 ✓ Build complete!
 ```
@@ -86,7 +86,7 @@ To delete the compiled programs and build again from scratch: `make clean` then 
 ## 4. Terminal 1: start the server
 
 ```bash
-cd ~/Banking-Management-System-v3
+cd ~/Banking-Management-System-v4.4
 ./server
 ```
 
@@ -111,7 +111,7 @@ Leave this terminal open. When clients connect and log in, you will see lines su
 Open a **new** terminal window:
 
 ```bash
-cd ~/Banking-Management-System-v3
+cd ~/Banking-Management-System-v4.4
 ./client
 ```
 
@@ -303,7 +303,7 @@ from the project folder (the scripts read the `data/` folder with a relative pat
 ### 8.1 Functional test (every menu item of all four roles)
 
 ```bash
-cd ~/Banking-Management-System-v3
+cd ~/Banking-Management-System-v4.4
 python3 tests/functional.py 8080
 ```
 
@@ -427,7 +427,7 @@ Optional check while the server runs: `kill -USR1 <PID>` prints
 | Problem / message | Cause and solution |
 |---|---|
 | `gcc: command not found` or `make: command not found` | Install the tools: `sudo apt install -y build-essential` |
-| `make: *** No targets specified and no makefile found.` | You are in the wrong folder. `cd` into `Banking-Management-System-v3` (the folder that contains `Makefile`). |
+| `make: *** No targets specified and no makefile found.` | You are in the wrong folder. `cd` into `Banking-Management-System-v4.4` (the folder that contains `Makefile`). |
 | `unzip: command not found` | `sudo apt install -y unzip` |
 | `Connection failed: Connection refused` and `Is the server running on 127.0.0.1:8080 ?` | Start `./server` in Terminal 1 first, then the client. If the server uses another port, give it to the client: `./client 127.0.0.1 9000`. |
 | `bind: Address already in use` and `Port 8080 is already in use...` | Another server (or program) uses port 8080. Stop it with Ctrl+C in its terminal, or start this one on another port: `./server 9000` and `./client 127.0.0.1 9000`. To find the program: `sudo apt install -y lsof` then `lsof -i :8080`. |
@@ -457,7 +457,7 @@ Optional check while the server runs: `kill -USR1 <PID>` prints
 | `manager.c` | Manager actions: activate/deactivate accounts, assign loans, review feedback. |
 | `admin.c` | Admin actions: add employee, promote/demote (manage roles). |
 | `records.c` | The only place that knows the layout of each CSV file (reads and writes one line of customers, loans, feedback). |
-| `utils.c` | Helpers: one **lock per CSV file**, reading and writing sockets, writing files with system calls (`write`, `fsync`, `rename`), the file lock (`fcntl`), logging. |
+| `utils.c` | Helpers: sockets, string buffer, logging, parsing. (Record locks and journal are in `storage.c`.) |
 | `signals.c` | A dedicated thread waits for Ctrl+C and other signals with `sigwait()`. |
 | `common.h` | Shared constants: port 8080, limits (100 clients), role numbers, account states. |
 | `data/*.csv` | The "database": plain text files, one per table. |
@@ -513,11 +513,10 @@ All numbers below come from clean sample data.
 
 * **Sockets:** the server and the clients talk over TCP (`socket`, `bind`, `listen`, `accept`, `connect`).
 * **Threads:** the server makes one thread per client, so many users work at the same time.
-* **Locks:** every CSV file has a read/write lock so two threads never change a file at the same moment;
-  `fcntl` file locks are also used when a file is rewritten.
+* **Locks:** every RECORD (row) is locked with an `fcntl` byte-range lock (open-file-description lock), so two threads never
+  change the same row at once, while other rows stay free. Multi-row changes use a redo journal.
 * **Semaphore + shared memory:** the list of logged-in users, which gives *one session per user*.
-* **Atomic updates:** a file is rewritten as a temp file, `fsync`ed, then `rename`d over the old one.
-  A transfer changes both accounts in one file, so money is never lost halfway.
+* **Atomic updates:** rows are updated in place with `pwrite` + `fsync`; a transfer writes both rows through the journal, so money is never lost halfway.
 * **Signals:** Ctrl+C is received by a special thread that shuts the server down cleanly.
 * **System calls:** files and the console use `open`, `read`, `write`, `fsync`, `rename`, `unlink`
   (no `fopen`, no `printf`), and there is no `fork` (threads are used instead).
@@ -533,6 +532,5 @@ All numbers below come from clean sample data.
    leave a loan "approved but not credited" (it can never be credited twice).
 3. **Passwords are stored and sent as plain text** (no hashing, no encryption).
 4. The server uses **threads, not `fork()`**, to serve clients.
-5. The `fcntl` lock protects against other *processes*; between the server's own threads the
-   per-file `pthread` locks do the work.
+5. Record locking uses Linux-only OFD locks (`F_OFD_SETLKW`); data files use fixed-width padded rows.
 6. Employees and admins can change only the username and password of an account (the data model has no other fields).

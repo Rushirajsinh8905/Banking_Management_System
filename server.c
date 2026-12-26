@@ -5,6 +5,7 @@
 #include "employee.h"
 #include "manager.h"
 #include "records.h"
+#include "storage.h"
 #include "server.h"
 #include "session_manager.h"
 #include "signals.h"
@@ -238,11 +239,11 @@ int main(int argc, char *argv[]) {
     /* Must happen before ANY other thread is created. */
     if (signals_init(wake_pipe[1]) != 0) return EXIT_FAILURE;
 
-    mkdir(DATA_DIR, 0755);
-
-    /* The socket is bound BEFORE touching shared memory: if the port is
-     * taken (server already running) we must exit without disturbing the
-     * running server's session table. */
+    /* v4.1: NOTHING persistent is touched until this process is sure it is the only
+     * server: first the port (bind), then the session table (shared memory), and only
+     * then storage_init(), which replays and empties the journal. A second server that
+     * fails on either check must not modify the data files or the journal of the
+     * running one. */
     int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (listen_fd == -1) {
         log_err("socket: %s\n", strerror(errno));
@@ -266,15 +267,28 @@ int main(int argc, char *argv[]) {
         close(listen_fd);
         return EXIT_FAILURE;
     }
-    if (listen(listen_fd, SOMAXCONN) == -1) {
-        log_err("listen: %s\n", strerror(errno));
+    if (init_session_manager() != 0) {
+        log_err("Could not initialise session manager. "
+                        "If no server is running, try: make reset-ipc\n");
         close(listen_fd);
         return EXIT_FAILURE;
     }
 
-    if (init_session_manager() != 0) {
-        log_err("Could not initialise session manager. "
-                        "If no server is running, try: make reset-ipc\n");
+    /* Safe point: we own the port and the session table. Create the data directory,
+     * convert files to fixed-width rows and finish any change a crash left half-done. */
+    mkdir(DATA_DIR, 0755);
+    if (storage_init() != 0) {
+        log_err("Storage start-up failed; the journal was kept for the next attempt.\n");
+        destroy_session_manager();
+        close(listen_fd);
+        return EXIT_FAILURE;
+    }
+
+    /* listen() last: until storage is ready, clients get "connection refused"
+     * instead of connecting to a server that cannot serve them yet. */
+    if (listen(listen_fd, SOMAXCONN) == -1) {
+        log_err("listen: %s\n", strerror(errno));
+        destroy_session_manager();
         close(listen_fd);
         return EXIT_FAILURE;
     }

@@ -18,9 +18,10 @@ add_executable(server
         manager.c
         admin.c
         utils.c
+        storage.c
         session_manager.c
 )
-target_link_libraries(server Threads::Threads)
+target_link_libraries(server Threads::Threads m)
 
 add_executable(client
         client.c

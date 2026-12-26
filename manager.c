@@ -24,40 +24,32 @@ static void activate_account(int sock) {
     }
 
     int found = 0, closed = 0, ok = 1;
-    CsvRewrite rw;
 
-    db_wrlock(DB_CUSTOMERS);
-    if (csv_rewrite_begin(&rw, CUSTOMERS_CSV, role_tmp_path(ROLE_CUSTOMER)) != 0) {
-        db_unlock(DB_CUSTOMERS);
+    Table t;
+    if (tbl_open(&t, TBL_CUSTOMERS) != 0) {
         send_message(sock, "Error opening file\n");
         return;
     }
-
-    char line[256];
-    if (!lr_next(&rw.in, line, sizeof(line))) line[0] = '\0';
-    sb_puts(&rw.out, role_csv_header(ROLE_CUSTOMER));
-
-    while (lr_next(&rw.in, line, sizeof(line))) {
-        AccountRecord r;
-        trim_string(line);
-        if (!parse_account_line(ROLE_CUSTOMER, line, &r)) {
-            if (line[0]) sb_appendf(&rw.out, "%s\n", line);
-            continue;
-        }
-        if (r.id == cid) {
+    AccountRecord r;
+    off_t off;
+    int f = acct_find(&t, ROLE_CUSTOMER, cid, &r, &off);
+    if (f < 0) ok = 0;
+    if (f == 1) {
+        int lk = acct_lock(&t, ROLE_CUSTOMER, off, cid, &r);     /* only this customer's row */
+        if (lk < 0) ok = 0;
+        if (lk == 1) {
             if (r.active == ACCOUNT_CLOSED) {
                 closed = 1;                 /* closed accounts stay closed */
             } else {
+                RecWrite w;
                 r.active = activate ? ACCOUNT_ACTIVE : ACCOUNT_DEACTIVATED;
+                ok = (acct_stage(&w, &t, ROLE_CUSTOMER, off, &r) == 0 && rec_commit(&w, 1) == 0);
                 found = 1;
             }
+            tbl_unlock_rec(&t, off);
         }
-        write_account_line(ROLE_CUSTOMER, &rw.out, &r);
     }
-
-    if (found) ok = (csv_rewrite_commit(&rw) == 0);
-    else csv_rewrite_abort(&rw);
-    db_unlock(DB_CUSTOMERS);
+    tbl_close(&t);
 
     if (!ok)        send_message(sock, "Error saving changes\n");
     else if (closed) send_message(sock, "Account is closed and cannot be changed\n");
@@ -78,49 +70,38 @@ static void assign_loan(int sock) {
     if (!parse_int(buf, &eid) || eid <= 0) { send_message(sock, "Invalid employee ID\n"); return; }
 
     /* FIX: loans could be assigned to employee IDs that don't exist. */
-    db_rdlock(DB_EMPLOYEES);
-    int emp_exists = find_account_by_id(ROLE_EMPLOYEE, eid, NULL);
-    db_unlock(DB_EMPLOYEES);
-    if (!emp_exists) {
+    int emp_exists = acct_peek_id(ROLE_EMPLOYEE, eid, NULL);
+    if (emp_exists != 1) {
         send_message(sock, "Employee not found\n");
         return;
     }
 
     enum { NOT_FOUND, NOT_PENDING, DONE, IO_FAIL } status = NOT_FOUND;
-    CsvRewrite rw;
 
-    db_wrlock(DB_LOANS);
-    if (csv_rewrite_begin(&rw, LOANS_CSV, LOANS_TMP) != 0) {
-        db_unlock(DB_LOANS);
+    Table t;
+    if (tbl_open(&t, TBL_LOANS) != 0) {
         send_message(sock, "Error opening file\n");
         return;
     }
-
-    char line[300];
-    if (!lr_next(&rw.in, line, sizeof(line))) line[0] = '\0';
-    sb_puts(&rw.out, LOANS_HEADER);
-
-    while (lr_next(&rw.in, line, sizeof(line))) {
-        LoanRecord l;
-        trim_string(line);
-        if (!parse_loan_line(line, &l)) {
-            if (line[0]) sb_appendf(&rw.out, "%s\n", line);
-            continue;
-        }
-        if (l.loan_id == lid) {
+    LoanRecord l;
+    off_t off;
+    int f = loan_find(&t, lid, &l, &off);
+    if (f < 0) status = IO_FAIL;
+    if (f == 1) {
+        int lk = loan_lock(&t, off, lid, &l);               /* lock only this loan row */
+        if (lk < 0) status = IO_FAIL;
+        if (lk == 1) {
             if (strcmp(l.status, "pending") != 0) {
                 status = NOT_PENDING;
             } else {
+                RecWrite w;
                 snprintf(l.assigned, sizeof(l.assigned), "%d", eid);
-                status = DONE;
+                status = (loan_stage(&w, &t, off, &l) == 0 && rec_commit(&w, 1) == 0) ? DONE : IO_FAIL;
             }
+            tbl_unlock_rec(&t, off);
         }
-        write_loan_line(&rw.out, &l);
     }
-
-    if (status == DONE) { if (csv_rewrite_commit(&rw) != 0) status = IO_FAIL; }
-    else csv_rewrite_abort(&rw);
-    db_unlock(DB_LOANS);
+    tbl_close(&t);
 
     switch (status) {
         case DONE:        send_message(sock, "Loan assigned\n"); break;
@@ -136,14 +117,13 @@ static void view_feedback(int sock) {
     int count = 0, unreviewed = 0;
     sb_appendf(&out, "\n=== Customer Feedback ===\n");
 
-    db_rdlock(DB_FEEDBACK);
-    LineReader lr;
-    if (lr_open(&lr, FEEDBACK_CSV) == 0) {
-        char line[512];
-        if (lr_next(&lr, line, sizeof(line))) {
-            while (lr_next(&lr, line, sizeof(line))) {
+    Table t;
+    if (tbl_open(&t, TBL_FEEDBACK) == 0) {
+        LineReader lr;
+        if (rows_begin(&t, &lr) == 0) {
+            char line[REC_BUF_MAX];
+            while (row_next(&t, &lr, line, sizeof(line))) {
                 FeedbackRecord f;
-                trim_string(line);
                 if (parse_feedback_line(line, &f)) {
                     sb_appendf(&out, "ID: %d | Customer: %d | Message: %s | Reviewed: %s\n",
                                f.id, f.customer_id, f.message, f.reviewed ? "Yes" : "No");
@@ -151,10 +131,10 @@ static void view_feedback(int sock) {
                     if (!f.reviewed) unreviewed++;
                 }
             }
+            lr_close(&lr);
         }
-        lr_close(&lr);
+        tbl_close(&t);
     }
-    db_unlock(DB_FEEDBACK);
 
     if (count == 0) sb_appendf(&out, "No feedback available\n");
     if (out.data) send_message(sock, out.data);
@@ -168,26 +148,39 @@ static void view_feedback(int sock) {
     if (!read_input(sock, buf, BUFFER_SIZE)) return;
     if (buf[0] != 'y' && buf[0] != 'Y') return;
 
-    CsvRewrite rw;
+    /* Mark reviewed row by row: each feedback row is locked only while it is changed,
+     * so customers can keep submitting feedback meanwhile. */
     int ok = 0;
-    db_wrlock(DB_FEEDBACK);
-    if (csv_rewrite_begin(&rw, FEEDBACK_CSV, FEEDBACK_TMP) == 0) {
-        char line[512];
-        if (!lr_next(&rw.in, line, sizeof(line))) line[0] = '\0';
-        sb_puts(&rw.out, FEEDBACK_HEADER);
-        while (lr_next(&rw.in, line, sizeof(line))) {
-            FeedbackRecord f;
-            trim_string(line);
-            if (!parse_feedback_line(line, &f)) {
-                if (line[0]) sb_appendf(&rw.out, "%s\n", line);
-                continue;
+    if (tbl_open(&t, TBL_FEEDBACK) == 0) {
+        LineReader lr;
+        ok = 1;
+        if (rows_begin(&t, &lr) == 0) {
+            char line[REC_BUF_MAX];
+            int ids[4096], n = 0;
+            while (n < 4096 && row_next(&t, &lr, line, sizeof(line))) {
+                FeedbackRecord f;
+                if (parse_feedback_line(line, &f) && !f.reviewed) ids[n++] = f.id;
             }
-            f.reviewed = 1;
-            write_feedback_line(&rw.out, &f);
+            lr_close(&lr);
+            for (int i = 0; i < n; i++) {
+                FeedbackRecord f;
+                off_t off;
+                if (fb_find(&t, ids[i], &f, &off) != 1) continue;
+                int lk = fb_lock(&t, off, ids[i], &f);
+                if (lk < 0) { ok = 0; break; }
+                if (lk == 1) {
+                    RecWrite w;
+                    f.reviewed = 1;
+                    if (fb_stage(&w, &t, off, &f) != 0 || rec_commit(&w, 1) != 0) ok = 0;
+                    tbl_unlock_rec(&t, off);
+                    if (!ok) break;
+                }
+            }
+        } else {
+            ok = 0;
         }
-        ok = (csv_rewrite_commit(&rw) == 0);
+        tbl_close(&t);
     }
-    db_unlock(DB_FEEDBACK);
 
     send_message(sock, ok ? "All feedback marked as reviewed\n" : "Error updating feedback\n");
 }
