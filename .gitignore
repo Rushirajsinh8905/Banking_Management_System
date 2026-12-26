@@ -1,0 +1,19 @@
+# build outputs
+server
+client
+*.o
+*.dSYM/
+cmake-build-*/
+build/
+
+# temp files written during CSV updates
+data/*.tmp
+
+# macOS
+.DS_Store
+
+# runtime / editor files
+data/journal.log
+.idea/
+.github/modernize/
+__MACOSX/
